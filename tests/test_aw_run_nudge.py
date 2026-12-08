@@ -947,3 +947,29 @@ def test_review_error_label_is_sent_as_label_not_double_counted(env, monkeypatch
     tc.get("/github/maintenance?nudge=true")
     sent = state["calls"][0]["prs"][0]
     assert "review-error:123-1" in sent["labels"] and "review_errors" not in sent
+
+
+def test_advisory_review_status_alone_does_not_make_ci_red():
+    roll = [{"__typename": "StatusContext", "context": "devteam/code-review-advisory", "state": "FAILURE"},
+            {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    assert aw_run_nudge.derive_ci(roll) == "green"
+    assert aw_run_nudge.ci_detail(roll)["failing"] == []
+
+
+def test_rerun_budget_expiry_leaves_queued_prs_eligible():
+    calls = []
+
+    async def gh(args):
+        calls.append(args[2])
+        await asyncio.sleep(1.0)   # holds the 8 slots past the budget
+        return 0, "", ""
+
+    n = 10
+    prs = [{"repo": "o/r", "number": i, "ci_sub": "first_red", "head_sha": "h",
+            "rerun_run_ids": [str(1000 + i)]} for i in range(n)]
+    verdicts = [{"repo": "o/r", "number": i, "cause": "ci_red"} for i in range(n)]
+    records = asyncio.run(aw_run_nudge.issue_reruns(prs, verdicts, gh, 1.0, budget_s=0.6))
+    started = {k for k in records}
+    assert len(started) == 8 and len(calls) == 8       # PRs 8 and 9 never called gh
+    for v in verdicts[8:]:
+        assert v["rerun"]["queued"] is True and f"o/r#{v['number']}" not in records

@@ -111,7 +111,7 @@ MERGE_ELIGIBLE_CONTEXT = "devteam/merge-eligible"
 #: the last ``/`` (a reusable job reports as "<caller job> / <job>").
 ADVISORY_CONTEXTS = frozenset({
     "devteam/ai-review", "devteam/code-review", "devteam/merge-eligible",
-    "devteam/provenance", "devteam/review-cap",
+    "devteam/provenance", "devteam/review-cap", "devteam/code-review-advisory",
     "ai-review", "code-review", "merge-eligible", "provenance-gate", "gate",
     "fork-notice", "merged-event", "merge-attempt", "CodeRabbit",
 })
@@ -441,8 +441,11 @@ async def issue_reruns(still_open: list, verdicts: list, gh_runner, now: float, 
             v["rerun"] = {"dry_run": True, "would_rerun": list(ids), "head_sha": pr["head_sha"]}
         return records
 
+    started: set = set()
+
     async def _one(item) -> None:
         v, pr, ids = item
+        started.add(pr_key(v))   # past the concurrency semaphore: gh is about to be called
         ok_ids, errors = [], []
         for rid in ids:
             code, out, err = await gh_runner(["run", "rerun", rid, "--repo", pr["repo"], "--failed"])
@@ -463,10 +466,14 @@ async def issue_reruns(still_open: list, verdicts: list, gh_runner, now: float, 
         await asyncio.wait_for(gm._bounded_gather(todo, _one, concurrency=gm.GH_MAX_CONCURRENCY),
                                timeout=budget_s)
     except asyncio.TimeoutError:
-        # The cut-off call may or may not have reached GitHub: record the attempt
-        # (not ok) so the head is never re-run a second time.
+        # A cut-off call may or may not have reached GitHub: record that attempt
+        # (not ok) so the head is never re-run a second time. A PR still queued
+        # behind the semaphore never called gh: leave it eligible for the next read.
         for v, pr, _ids in todo:
-            if pr_key(v) not in records:
+            if pr_key(v) not in started:
+                v["rerun"] = {"ok": False, "queued": True,
+                              "error": "rerun not started within the budget (retried next read)"}
+            elif pr_key(v) not in records:
                 rec = {"head_sha": pr["head_sha"], "run_ids": [], "at": now, "ok": False,
                        "error": f"rerun exceeded its {budget_s:.0f}s budget"}
                 records[pr_key(v)] = rec
