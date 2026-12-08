@@ -747,3 +747,203 @@ def test_idle_open_zero_threshold_skips_unknown_timestamp(monkeypatch):
     pr = {**_tagged_pr(0.25), "updated_at": None}
     e = aw_run_nudge.plan_nudge_result([pr], [{**_active_v(), "verdict": "recent"}], {}, NOWT)["o/r#6"]
     assert e["verdict"] != "idle_open"
+
+
+# ── PR-unstick 5/6: untagged Dev Team PRs, disposition, has_work, rerun ──────
+
+CARD = "4305bf3b-9510-8139-a3bb-c9ada68bd0b4"
+
+
+def _devteam(n=7):
+    """Cached scan entry of a Dev Team PR with NO aw-run label."""
+    return {**_tagged(n), "run_id": "", "devteam": True, "labels": ["devteam:reviewed"]}
+
+
+def _red_view(*, extra=None, base_ref="master"):
+    roll = [{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "FAILURE",
+             "detailsUrl": "https://github.com/o/r/actions/runs/111/job/9"},
+            {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+             "detailsUrl": "https://github.com/o/r/actions/runs/222/job/8"},
+            {"__typename": "CheckRun", "name": "devteam/code-review", "status": "COMPLETED",
+             "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/333/job/7"}]
+    return {"state": "OPEN", "headRefOid": "sha1", "labels": _lab("devteam:reviewed"),
+            "headRefName": "devteam/4305bf3b-x", "baseRefName": base_ref, "mergeable": "MERGEABLE",
+            "mergeStateStatus": "UNSTABLE", "statusCheckRollup": roll + (extra or []),
+            "createdAt": "2026-11-20T00:00:00Z", "body": f"x\nCard: {CARD}\n",
+            "updatedAt": "2026-11-20T00:00:00Z"}
+
+
+def _gh_recorder(state):
+    """gh runner: pr view -> state['view']; api check-runs -> state['base_runs'];
+    run rerun -> recorded (state['rerun_fail'] makes it fail)."""
+    async def gh(args):
+        state.setdefault("gh_calls", []).append(list(args))
+        if args[:2] == ["pr", "view"]:
+            return 0, json.dumps(state["view"]), ""
+        if args[0] == "api" and "check-runs" in args[1]:
+            return 0, json.dumps({"check_runs": state.get("base_runs", [])}), ""
+        if args[:2] == ["run", "rerun"]:
+            if state.get("rerun_fail"):
+                return 1, "", "HTTP 403: Resource not accessible by integration"
+            return 0, "", ""
+        return 1, "", "unexpected"
+    return gh
+
+
+def _reruns(state):
+    return [c for c in state.get("gh_calls", []) if c[:2] == ["run", "rerun"]]
+
+
+def _verdicts(state, **over):
+    def client(body):
+        state["calls"].append(body)
+        return {"ok": True, "verdicts": [
+            {"repo": p["repo"], "number": p["number"], "url": p["url"], "run_id": p["run_id"],
+             "verdict": "escalate", "reason": "r", "cause": "ci_red", "cause_sub": "first_red",
+             "cause_count": 1, "fix_attempts": 0, "disposition": "none", **over}
+            for p in body["prs"]]}
+    return client
+
+
+def test_untagged_devteam_pr_reaches_the_nudge_with_branch_and_card(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    r = tc.get("/github/maintenance?nudge=true").json()
+    sent = state["calls"][0]["prs"][0]
+    assert sent["run_id"] == "" and sent["card_id"] == CARD
+    assert sent["head_ref"] == "devteam/4305bf3b-x" and sent["labels"] == ["devteam:reviewed"]
+    assert sent["ci_sub"] == "first_red" and sent["failing_checks"] == ["pytest", "lint"]
+    assert sent["open_age_s"] > 0 and "review_errors" not in sent
+    assert r["aw_run"]["dropped"] == []
+
+
+def test_live_recheck_drops_a_pr_that_lost_every_devteam_signal(env):
+    tc, app, state, _ = env
+    state["view"] = {**_red_view(), "labels": _lab("enhancement"), "headRefName": "feat/x"}
+    app._maintenance._gh_runner = _gh_recorder(state)
+    _warm(app, tagged=[_devteam()])
+    r = tc.get("/github/maintenance?nudge=true").json()
+    assert state["calls"] == [] and "label removed" in r["aw_run"]["dropped"][0]["reason"]
+
+
+def test_disposition_none_is_handed_off_every_read_in_flight_and_parked_are_not(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    app._maintenance._gh_runner = _gh_recorder(state)
+    _warm(app, tagged=[_devteam()])
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state, cause="conflicts"))
+    for _ in range(3):  # no 48h wait: every nudge hands it over again
+        r = tc.get("/github/maintenance?nudge=true").json()
+        assert len(r["prs"]) == 1
+    row = r["prs"][0]["aw_run"]
+    assert (row["cause"], row["cause_count"], row["fix_attempts"], row["disposition"]) == \
+        ("conflicts", 1, 0, "none")
+    assert len(tc.get("/github/maintenance").json()["prs"]) == 1   # plain re-read too
+    for disp in ({"disposition": "in_flight", "closer_run_id": "a" * 32},
+                 {"disposition": "parked", "park_reason": "base_red"}):
+        monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state, cause="conflicts", **disp))
+        r = tc.get("/github/maintenance?nudge=true").json()
+        assert r["prs"] == [], disp
+
+
+def test_has_work_follows_unowned_stuck_prs_and_counts(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    app._maintenance._gh_runner = _gh_recorder(state)
+    _warm(app, tagged=[_devteam()])     # zero ordinary attention PRs
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state, cause="conflicts"))
+    r = tc.get("/github/maintenance?nudge=true").json()
+    assert r["has_work"] is True and r["counts"]["stuck"] == 1
+    for disp, key in (({"disposition": "in_flight", "closer_run_id": "a" * 32}, "in_flight"),
+                      ({"disposition": "parked", "park_reason": "base_red"}, "parked")):
+        monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state, cause="conflicts", **disp))
+        r = tc.get("/github/maintenance?nudge=true").json()
+        assert r["has_work"] is False, disp
+        assert r["counts"]["stuck"] == 0 and r["counts"][key] == 1
+        assert tc.get("/github/maintenance").json()["has_work"] is False
+
+
+def test_rerun_failed_jobs_exactly_once_per_head_then_regression(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    r1 = tc.get("/github/maintenance?nudge=true").json()
+    # failing required runs only: pytest (111) and lint (222); never the advisory code-review (333)
+    assert [c[2] for c in _reruns(state)] == ["111", "222"]
+    assert all(c[3:] == ["--repo", "o/r", "--failed"] for c in _reruns(state))
+    rr = r1["prs"][0]["aw_run"]["rerun"]
+    assert rr["ok"] is True and rr["head_sha"] == "sha1" and rr["run_ids"] == ["111", "222"]
+    assert r1["prs"][0]["aw_run"]["cause_sub"] == "first_red"
+    # same head red again: regression, no second rerun
+    r2 = tc.get("/github/maintenance?nudge=true").json()
+    assert state["calls"][1]["prs"][0]["ci_sub"] == "regression"
+    assert len(_reruns(state)) == 2 and r2["prs"][0]["aw_run"]["cause_sub"] == "regression"
+    # a new head is a new first_red: rerun again
+    state["view"] = {**_red_view(), "headRefOid": "sha2"}
+    tc.get("/github/maintenance?nudge=true")
+    assert len(_reruns(state)) == 4
+
+
+def test_no_rerun_when_base_is_red_on_the_same_check_or_cause_is_not_ci_red(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    state["base_runs"] = [{"name": "pytest", "conclusion": "failure"}]
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    tc.get("/github/maintenance?nudge=true")
+    assert state["calls"][0]["prs"][0]["ci_sub"] == "base_red" and _reruns(state) == []
+    state["base_runs"] = []
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state, cause="conflicts"))
+    tc.get("/github/maintenance?nudge=true")
+    assert _reruns(state) == []
+
+
+def test_only_advisory_red_never_reruns_and_dry_run_never_runs(env, monkeypatch):
+    tc, app, state, _ = env
+    view = _red_view()
+    view["statusCheckRollup"] = [view["statusCheckRollup"][2]]   # only devteam/code-review red
+    state["view"] = view
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    tc.get("/github/maintenance?nudge=true")
+    assert _reruns(state) == []
+    state["view"] = _red_view()
+    r = tc.get("/github/maintenance?nudge=true&nudge_dry_run=true").json()
+    assert _reruns(state) == []
+    assert r["aw_run"]["dry_run_verdicts"][0]["rerun"]["would_rerun"] == ["111", "222"]
+
+
+def test_rerun_permission_failure_is_in_band_and_not_retried(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = _red_view()
+    state["rerun_fail"] = True
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    r = tc.get("/github/maintenance?nudge=true").json()
+    assert r["aw_run"]["error"] is None and len(r["prs"]) == 1
+    rr = r["prs"][0]["aw_run"]["rerun"]
+    assert rr["ok"] is False and "403" in rr["error"]
+    n = len(_reruns(state))
+    tc.get("/github/maintenance?nudge=true")
+    assert len(_reruns(state)) == n          # the head is not retried
+    assert state["calls"][1]["prs"][0]["ci_sub"] == "first_red"   # no rerun happened: not a regression
+
+
+def test_review_error_label_is_sent_as_label_not_double_counted(env, monkeypatch):
+    tc, app, state, _ = env
+    state["view"] = {**_red_view(), "labels": _lab("devteam:reviewed", "review-error:123-1",
+                                                   "review-error:123-2")}
+    app._maintenance._gh_runner = _gh_recorder(state)
+    monkeypatch.setattr(aw_run_nudge, "call_nudge", _verdicts(state))
+    _warm(app, tagged=[_devteam()])
+    tc.get("/github/maintenance?nudge=true")
+    sent = state["calls"][0]["prs"][0]
+    assert "review-error:123-1" in sent["labels"] and "review_errors" not in sent

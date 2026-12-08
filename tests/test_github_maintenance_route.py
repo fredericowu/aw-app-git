@@ -86,7 +86,8 @@ def test_has_work_true_when_a_pr_needs_attention(setup):
     assert body["prs"] == [_pr()]
     assert body["failing_flows"] == []
     assert body["counts"] == {"prs": 1, "failing_flows": 0, "scanned_repos": 5, "truncated": False,
-                              "mode": "all", "watched_repos": 5}
+                              "mode": "all", "watched_repos": 5,
+                              "stuck": 0, "in_flight": 0, "parked": 0}
 
 
 def test_has_work_true_when_a_flow_is_failing(setup):
@@ -105,7 +106,8 @@ def test_has_work_false_on_a_warm_but_clean_cache(setup):
     assert body["has_work"] is False
     assert body["prs"] == [] and body["failing_flows"] == []
     assert body["counts"] == {"prs": 0, "failing_flows": 0, "scanned_repos": 5, "truncated": False,
-                              "mode": "all", "watched_repos": 5}
+                              "mode": "all", "watched_repos": 5,
+                              "stuck": 0, "in_flight": 0, "parked": 0}
 
 
 def test_limit_truncates_the_lists_but_not_the_counts(setup):

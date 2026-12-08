@@ -91,7 +91,7 @@ DEVTEAM_PR_LABEL_PREFIXES = ("devteam:", "review-count:", "aw-agent:", "aw-run:"
 IDLE_OPEN_MINUTES = float(os.environ.get("AW_GIT_IDLE_OPEN_MINUTES") or 10)
 
 SEARCH_FIELDS = "number,repository,title,url,updatedAt,isDraft,createdAt,author,authorAssociation,labels"
-VIEW_FIELDS = "statusCheckRollup,reviewDecision,mergeable,isDraft,updatedAt"
+VIEW_FIELDS = "statusCheckRollup,reviewDecision,mergeable,isDraft,updatedAt,headRefName"
 
 # Same reasoning as pr_scan.py's own SEARCH_LIMIT (code-review finding, PR
 # #41): `gh search prs` defaults to 30 best-match results, not updatedAt —
@@ -599,6 +599,33 @@ def extract_aw_run_id(labels: Any) -> "str | None":
     return None
 
 
+DEVTEAM_BRANCH_RE = re.compile(r"^devteam/[0-9a-f]{8}-", re.IGNORECASE)
+_CARD_LINE_RE = re.compile(r"^[\s>*_`-]*card[\s*_`]*:(?P<rest>.*)$", re.IGNORECASE | re.MULTILINE)
+_CARD_ID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+                         r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
+
+
+def has_devteam_label(labels: Any) -> bool:
+    return any(n.startswith(DEVTEAM_PR_LABEL_PREFIXES) for n in label_names(labels))
+
+
+def is_devteam_pr(labels: Any, head_ref: "str | None" = None) -> bool:
+    """A Dev Team PR: any ``DEVTEAM_PR_LABEL_PREFIXES`` label, or a
+    ``devteam/<8hex>-*`` head branch."""
+    return has_devteam_label(labels) or bool(DEVTEAM_BRANCH_RE.match(head_ref or ""))
+
+
+def extract_card_id(body: "str | None") -> str:
+    """The Kanban card id from a PR body ``Card:`` line, as a dashed uuid, else
+    ``""``. A page URL (``...-<32hex>``) is accepted too."""
+    for m in _CARD_LINE_RE.finditer(body or ""):
+        ids = _CARD_ID_RE.findall(m.group("rest"))
+        if ids:
+            raw = ids[-1].lower().replace("-", "")
+            return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+    return ""
+
+
 def _pr_key(full_name: str, number: Any) -> str:
     return f"{full_name}#{number}"
 
@@ -693,10 +720,12 @@ async def scan_pr_attention(*, now: float, gh_runner: GhRunner, cloned_full_name
         key = _pr_key(full_name, pr.get("number"))
         open_pr_keys.add(key)
         run_id = extract_aw_run_id(pr.get("labels"))
-        if run_id:
+        # An untagged Dev Team PR (any devteam label, no usable ``aw-run:`` id) goes
+        # through the nudge too, with an empty run_id: AP-MT links it through its card.
+        if run_id or has_devteam_label(pr.get("labels")):
             aw_run_prs.append({
                 "repo": full_name, "number": pr.get("number"), "url": pr.get("url"),
-                "title": pr.get("title"), "run_id": run_id,
+                "title": pr.get("title"), "run_id": run_id or "", "devteam": True,
                 "author": (pr.get("author") or {}).get("login"),
                 "author_association": pr.get("authorAssociation") or None,
                 "labels": label_names(pr.get("labels")), "is_draft": bool(pr.get("isDraft")),
@@ -725,6 +754,19 @@ async def scan_pr_attention(*, now: float, gh_runner: GhRunner, cloned_full_name
             return
         if view.get("isDraft"):
             return
+        if not tagged and DEVTEAM_BRANCH_RE.match(view.get("headRefName") or ""):
+            # No devteam label and no aw-run id, but a ``devteam/<8hex>-*`` branch:
+            # a Dev Team PR all the same. Move it to the nudge path (not stamped).
+            aw_run_prs.append({
+                "repo": full_name, "number": pr.get("number"), "url": pr.get("url"),
+                "title": pr.get("title"), "run_id": "", "devteam": True,
+                "head_ref": view.get("headRefName"),
+                "author": (pr.get("author") or {}).get("login"),
+                "author_association": pr.get("authorAssociation") or None,
+                "labels": label_names(pr.get("labels")), "is_draft": False,
+                "updated_at": pr.get("updatedAt"),
+            })
+            tagged = True
         badge, _ci = github_prs.classify_pr(view)
         updated_at = view.get("updatedAt") or pr.get("updatedAt")
         age_hours = None

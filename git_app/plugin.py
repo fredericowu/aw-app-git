@@ -712,8 +712,17 @@ class GitAppPlugin:
                         except Exception:  # cleanup only: never lose the filtered response
                             log.exception("verdict-store cleanup for closed PRs failed")
 
+            # Dev Team PRs that are stuck: ``stuck`` = nobody owns it (no live closer,
+            # not parked), the only kind that keeps ``has_work`` true on its own.
+            closed_keys = {aw_run_nudge.pr_key(e) for e in closed}
+            stuck_n = in_flight_n = parked_n = 0
+            if aw_run_block is not None:
+                stuck_n = len([k for k in aw_run_block.get("unowned_keys") or []
+                               if k not in closed_keys])
+                in_flight_n = int(aw_run_block.get("in_flight") or 0)
+                parked_n = int(aw_run_block.get("parked") or 0)
             result = {
-                "has_work": bool(prs_list) or bool(failing_flows),
+                "has_work": bool(prs_list) or bool(failing_flows) or stuck_n > 0,
                 "prs": prs_list[:limit],
                 "failing_flows": failing_flows[:limit],
                 "counts": {
@@ -723,6 +732,9 @@ class GitAppPlugin:
                     "truncated": bool(counts.get("truncated")),
                     "mode": counts.get("mode", "all"),
                     "watched_repos": counts.get("watched_repos", 0),
+                    "stuck": stuck_n,
+                    "in_flight": in_flight_n,
+                    "parked": parked_n,
                 },
             }
             if aw_run_block is not None:

@@ -1111,9 +1111,11 @@ def test_green_pr_with_stale_devteam_labels_reaches_attention_even_if_fresh_badg
     pr["labels"] = [{"name": "devteam:awaiting-fixes"}, {"name": "review-count:1"}]
     view = {**_green_view(pr), "reviewDecision": "APPROVED", "mergeable": "UNKNOWN"}  # badge: open
     result, _ = _sweep({"tekflox": [pr]}, view_responses={pr["url"]: view})
-    assert len(result["attention"]) == 1
-    assert "stale labels on green PR: devteam:awaiting-fixes" in result["attention"][0]["attention_reason"]
-    assert result["attention"][0]["stale_labels"] == ["devteam:awaiting-fixes"]
+    # An untagged Dev Team PR goes through the nudge path now (run_id empty).
+    assert result["attention"] == [] and len(result["aw_run_attention"]) == 1
+    assert "stale labels on green PR: devteam:awaiting-fixes" in result["aw_run_attention"][0]["attention_reason"]
+    assert result["aw_run_prs"][0]["stale_labels"] == ["devteam:awaiting-fixes"]
+    assert result["aw_run_prs"][0]["run_id"] == ""
 
 
 def test_stale_labels_ignored_when_recently_updated_failing_or_unlabelled():
@@ -1184,8 +1186,10 @@ def test_idle_devteam_pr_surfaces_as_idle_open_even_when_ci_is_green():
     pr = _search_pr(22, updated_hours_ago=0.25)
     pr["labels"] = [{"name": "devteam:reviewed"}, {"name": "review-count:1"}]
     result, _ = _sweep({"tekflox": [pr]}, view_responses={pr["url"]: _quiet_view(pr)})
-    assert [e["number"] for e in result["attention"]] == [22]
-    assert "idle_open" in result["attention"][0]["attention_reason"]
+    assert result["attention"] == []
+    assert [e["number"] for e in result["aw_run_attention"]] == [22]
+    assert "idle_open" in result["aw_run_attention"][0]["attention_reason"]
+    assert result["aw_run_prs"][0]["run_id"] == "" and result["aw_run_prs"][0]["devteam"] is True
 
 
 def test_idle_open_ignores_fresh_unlabelled_and_draft_prs():
@@ -1198,3 +1202,23 @@ def test_idle_open_ignores_fresh_unlabelled_and_draft_prs():
     result, _ = _sweep({"tekflox": [fresh, human, draft]}, view_responses={
         p["url"]: _quiet_view(p) for p in (fresh, human, draft)})
     assert result["attention"] == []
+
+
+def test_non_devteam_pr_never_reaches_the_nudge_path_and_devteam_branch_does():
+    human = _search_pr(40, updated_hours_ago=3)
+    human["labels"] = [{"name": "enhancement"}]
+    branch = _search_pr(41, updated_hours_ago=3)
+    branch["labels"] = [{"name": "enhancement"}]
+    views = {human["url"]: {**_quiet_view(human), "headRefName": "feat/x"},
+             branch["url"]: {**_quiet_view(branch), "headRefName": "devteam/4305bf3b-gate"}}
+    result, _ = _sweep({"tekflox": [human, branch]}, view_responses=views)
+    assert [p["number"] for p in result["aw_run_prs"]] == [41]
+    assert result["aw_run_prs"][0]["head_ref"] == "devteam/4305bf3b-gate"
+
+
+def test_extract_card_id_reads_the_card_line_only():
+    cid = "4305bf3b-9510-8139-a3bb-c9ada68bd0b4"
+    assert gm.extract_card_id(f"intro\nCard: {cid}\n") == cid
+    assert gm.extract_card_id("**Card:** https://app.notion.com/p/Title-4305bf3b95108139a3bbc9ada68bd0b4") == cid
+    assert gm.extract_card_id(f"see {cid} for details") == ""
+    assert gm.extract_card_id(None) == ""
